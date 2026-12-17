@@ -1,0 +1,61 @@
+// NOTE: written but NOT executed in the authoring environment (Google/Maven/Gradle hosts were blocked there).
+// The APK delivered with the project was built with the offline apktool path (scripts/build-apk.mjs).
+plugins { id 'com.android.application' }
+
+def versionJson = new groovy.json.JsonSlurper().parse(file('../../package.json'))
+def monMode = (project.findProperty('mon') ?: 'off').toString()          // -Pmon=off|test
+if (!['off', 'test'].contains(monMode)) throw new GradleException('-Pmon must be off or test')
+
+android {
+    namespace 'com.hamidyarali.mysupermarket'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.hamidyarali.mysupermarket'
+        minSdk 24
+        targetSdk 34
+        versionCode (versionJson.build ?: 10000) as int
+        versionName versionJson.version + (monMode == 'test' ? '-test' : '')
+    }
+    signingConfigs {
+        release {
+            // Release signing comes ONLY from environment variables or an untracked keystore.properties.
+            // There is deliberately no debug-key fallback: without a key the release build fails.
+            def props = new Properties()
+            def pf = rootProject.file('keystore.properties')
+            if (pf.exists()) pf.withInputStream { props.load(it) }
+            def ks = System.getenv('ANDROID_KEYSTORE_FILE') ?: props.getProperty('storeFile')
+            if (ks) {
+                storeFile file(ks)
+                storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD') ?: props.getProperty('storePassword')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS') ?: props.getProperty('keyAlias')
+                keyPassword System.getenv('ANDROID_KEY_PASSWORD') ?: props.getProperty('keyPassword')
+                enableV1Signing true; enableV2Signing true; enableV3Signing true
+            }
+        }
+    }
+    buildTypes {
+        release {
+            debuggable false
+            minifyEnabled false     // the game is bundled/minified by esbuild; the Java shell is tiny
+            signingConfig signingConfigs.release
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    packagingOptions { jniLibs { useLegacyPackaging false } }
+    lint { abortOnError false }
+}
+
+// 1) build the web bundle with esbuild  2) copy it to assets/www
+def webDir = layout.buildDirectory.dir('web')
+tasks.register('buildWeb', Exec) {
+    workingDir rootProject.file('..')
+    commandLine 'node', 'scripts/build-web.mjs', "--mon=${monMode}", "--out=${webDir.get().asFile.absolutePath}"
+}
+tasks.register('copyWeb', Copy) { dependsOn 'buildWeb'; from webDir; into layout.buildDirectory.dir('generated/www/assets/www') }
+android.sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/www/assets')
+tasks.matching { it.name == 'mergeReleaseAssets' || it.name == 'mergeDebugAssets' }.configureEach { dependsOn 'copyWeb' }
+
+// fail the release build if the signing key is missing (never silently produce a debug-signed release)
+tasks.matching { it.name == 'validateSigningRelease' }.configureEach {
+    doFirst { if (!android.signingConfigs.release.storeFile) throw new GradleException('Release keystore not configured (ANDROID_KEYSTORE_FILE / keystore.properties). Refusing to build an unsigned or debug-signed release.') }
+}
